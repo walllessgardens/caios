@@ -1,0 +1,125 @@
+name: Deploy Backend
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          cd backend
+          npm ci
+
+      - name: Build backend
+        run: |
+          cd backend
+          npm run build
+
+      - name: Create deployment package
+        run: |
+          cd backend
+          tar -czf deploy.tar.gz dist package.json package-lock.json
+
+      - name: Deploy to server
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USERNAME }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          script: |
+            # Create app directory
+            sudo mkdir -p /opt/backend-app
+            sudo chown ${{ secrets.SERVER_USERNAME }}:${{ secrets.SERVER_USERNAME }} /opt/backend-app
+            cd /opt/backend-app
+
+            # Backup existing deployment if it exists
+            if [ -d "dist" ]; then
+              sudo mv dist dist.backup.$(date +%Y%m%d_%H%M%S)
+            fi
+
+      - name: Copy files to server
+        uses: appleboy/scp-action@v0.1.5
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USERNAME }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          source: "backend/deploy.tar.gz"
+          target: "/tmp"
+          strip_components: 1
+
+      - name: Setup and start service
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USERNAME }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          script: |
+            # Extract deployment package
+            cd /opt/backend-app
+            tar -xzf /tmp/deploy.tar.gz
+            rm /tmp/deploy.tar.gz
+
+            # Install production dependencies
+            npm ci --production
+
+            # Create systemd service file
+            sudo tee /etc/systemd/system/backend-app.service > /dev/null <<EOF
+            [Unit]
+            Description=Backend Node.js Application
+            After=network.target
+
+            [Service]
+            Type=simple
+            User=${{ secrets.SERVER_USERNAME }}
+            WorkingDirectory=/opt/backend-app
+            ExecStart=/usr/bin/node /opt/backend-app/dist/index.js
+            Restart=always
+            RestartSec=10
+            StandardOutput=journal
+            StandardError=journal
+            SyslogIdentifier=backend-app
+
+            # Environment variables
+            Environment=NODE_ENV=production
+            Environment=PORT=3000
+
+            # Security settings
+            NoNewPrivileges=true
+            PrivateTmp=true
+            ProtectHome=true
+            ProtectSystem=strict
+            ReadWritePaths=/opt/backend-app
+
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+
+            # Reload systemd, enable and start the service
+            sudo systemctl daemon-reload
+            sudo systemctl enable backend-app.service
+            sudo systemctl restart backend-app.service
+
+            # Check service status
+            sudo systemctl status backend-app.service --no-pager
+
+            # Show recent logs
+            sudo journalctl -u backend-app.service -n 20 --no-pager
